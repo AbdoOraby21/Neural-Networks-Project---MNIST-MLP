@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MNIST digit recogniser</title>
+<style>
+  :root { color-scheme: dark; --bg:#0a0c10; --panel:#0f131b; --line:#1f2733; --ink:#e9eef7; --muted:#7d879b; --accent:#6ee7a8; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--ink);
+         font-family: ui-monospace, SFMono-Regular, Menlo, monospace; padding:32px 20px; }
+  .head { max-width:980px; margin:0 auto 22px; }
+  h1 { font-size:20px; letter-spacing:.02em; margin:0 0 6px; }
+  .head p { color:var(--muted); font-size:13px; margin:0; }
+  .grid { max-width:980px; margin:0 auto; display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+  @media (max-width:760px){ .grid { grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; }
+  .panel h2 { font-size:12px; letter-spacing:.14em; color:var(--muted); margin:0 0 16px; font-weight:600; }
+  .tabs { display:flex; gap:8px; margin-bottom:14px; }
+  .tab { flex:1; text-align:center; padding:9px 10px; font-size:12px; border:1px solid var(--line);
+         border-radius:9px; background:transparent; color:var(--muted); cursor:pointer; font-family:inherit; }
+  .tab.on { color:var(--ink); border-color:#2f3a4d; background:#151b26; }
+  .drop { border:1px dashed #2b3546; border-radius:12px; min-height:230px; display:flex; align-items:center;
+          justify-content:center; text-align:center; color:var(--muted); font-size:12px; line-height:1.9; cursor:pointer; }
+  .drop.over { border-color:var(--accent); color:var(--ink); }
+  canvas { background:#000; border-radius:12px; width:100%; max-width:280px; touch-action:none; cursor:crosshair; display:block; margin:0 auto; }
+  .row { display:flex; gap:10px; margin-top:16px; }
+  button.action { flex:1; padding:12px 14px; border-radius:10px; font-family:inherit; font-size:12px;
+                  letter-spacing:.1em; cursor:pointer; border:1px solid var(--line); background:#151b26; color:var(--ink); }
+  button.action.primary { background:var(--accent); color:#04120a; border-color:transparent; font-weight:700; }
+  .pred { min-height:230px; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; }
+  .digit { font-size:96px; line-height:1; letter-spacing:.06em; }
+  .digit.empty { color:#2a3240; }
+  .conf { color:var(--muted); font-size:12px; margin-top:12px; }
+  .chips { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-top:14px; }
+  .chip { border:1px solid var(--line); border-radius:8px; padding:5px 9px; font-size:11px; color:var(--muted); }
+  .note { max-width:980px; margin:18px auto 0; color:#5c6678; font-size:11px; }
+</style>
+</head>
+<body>
+<div class="head">
+  <h1>MNIST digit recogniser</h1>
+  <p>{% if accuracy %}PyTorch MLP · measured test accuracy {{ '%.2f'|format(accuracy * 100) }}%{% else %}Run train.py to create the model{% endif %}</p>
+</div>
+
+<div class="grid">
+  <section class="panel">
+    <h2>// INPUT</h2>
+    <div class="tabs">
+      <button class="tab on" id="tab-upload" type="button">Upload Image</button>
+      <button class="tab" id="tab-draw" type="button">Draw Digit</button>
+    </div>
+
+    <div id="pane-upload">
+      <div class="drop" id="drop">
+        Click or drag &amp; drop<br>PNG / JPG · White BG · Black digit
+      </div>
+      <input type="file" id="file" accept="image/*" hidden>
+    </div>
+
+    <div id="pane-draw" hidden>
+      <canvas id="pad" width="280" height="280"></canvas>
+    </div>
+
+    <div class="row">
+      <button class="action primary" id="recognize" type="button">RECOGNIZE</button>
+      <button class="action" id="clear" type="button">CLEAR</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>// PREDICTION</h2>
+    <div class="pred">
+      <div class="digit empty" id="digit">—</div>
+      <div class="conf" id="conf">Waiting for input...</div>
+      <div class="chips" id="chips"></div>
+    </div>
+  </section>
+</div>
+
+<div class="note">Draw one or more digits, or upload a picture of them. Everything runs locally through the Flask app.</div>
+
+<script>
+const pad = document.getElementById('pad');
+const ctx = pad.getContext('2d');
+const digitEl = document.getElementById('digit');
+const confEl = document.getElementById('conf');
+const chipsEl = document.getElementById('chips');
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('file');
+let mode = 'upload';
+let chosen = null;
+let drawing = false;
+
+function resetCanvas() {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, pad.width, pad.height);
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 18;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+}
+resetCanvas();
+
+function setMode(next) {
+  mode = next;
+  document.getElementById('tab-upload').classList.toggle('on', next === 'upload');
+  document.getElementById('tab-draw').classList.toggle('on', next === 'draw');
+  document.getElementById('pane-upload').hidden = next !== 'upload';
+  document.getElementById('pane-draw').hidden = next !== 'draw';
+}
+document.getElementById('tab-upload').onclick = () => setMode('upload');
+document.getElementById('tab-draw').onclick = () => setMode('draw');
+
+function point(e) {
+  const r = pad.getBoundingClientRect();
+  const p = e.touches ? e.touches[0] : e;
+  return { x: (p.clientX - r.left) * pad.width / r.width, y: (p.clientY - r.top) * pad.height / r.height };
+}
+function begin(e) { drawing = true; const { x, y } = point(e); ctx.beginPath(); ctx.moveTo(x, y); e.preventDefault(); }
+function extend(e) { if (!drawing) return; const { x, y } = point(e); ctx.lineTo(x, y); ctx.stroke(); e.preventDefault(); }
+function stop() { drawing = false; }
+pad.addEventListener('mousedown', begin); pad.addEventListener('mousemove', extend);
+window.addEventListener('mouseup', stop);
+pad.addEventListener('touchstart', begin); pad.addEventListener('touchmove', extend); pad.addEventListener('touchend', stop);
+
+drop.onclick = () => fileInput.click();
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); takeFile(e.dataTransfer.files[0]); };
+fileInput.onchange = () => takeFile(fileInput.files[0]);
+
+function takeFile(file) {
+  if (!file) return;
+  chosen = file;
+  const img = new Image();
+  img.onload = () => {
+    drop.style.background = `url(${img.src}) center/contain no-repeat`;
+    drop.style.color = 'transparent';
+  };
+  img.src = URL.createObjectURL(file);
+}
+
+document.getElementById('clear').onclick = () => {
+  chosen = null;
+  fileInput.value = '';
+  drop.style.background = '';
+  drop.style.color = '';
+  resetCanvas();
+  digitEl.textContent = '—';
+  digitEl.classList.add('empty');
+  confEl.textContent = 'Waiting for input...';
+  chipsEl.innerHTML = '';
+};
+
+async function send(body, isJson) {
+  confEl.textContent = 'Recognising...';
+  chipsEl.innerHTML = '';
+  try {
+    const res = await fetch('/predict', isJson
+      ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+      : { method: 'POST', body });
+    const data = await res.json();
+    if (data.error) { confEl.textContent = data.error; return; }
+    if (!data.digits.length) {
+      digitEl.textContent = '—';
+      digitEl.classList.add('empty');
+      confEl.textContent = data.detail || 'No digits found.';
+      return;
+    }
+    digitEl.textContent = data.text;
+    digitEl.classList.remove('empty');
+    const best = data.digits.reduce((a, b) => (a.confidence >= b.confidence ? a : b));
+    confEl.textContent = data.digits.length > 1
+      ? `Confidence ${(best.confidence * 100).toFixed(1)}% · ${data.digits.length} digits`
+      : `Confidence ${(best.confidence * 100).toFixed(1)}%`;
+    chipsEl.innerHTML = data.digits.map(d => `<span class="chip">${d.digit} · ${(d.confidence * 100).toFixed(1)}%</span>`).join('');
+  } catch (err) {
+    confEl.textContent = 'Request failed: ' + err.message;
+  }
+}
+
+document.getElementById('recognize').onclick = () => {
+  if (mode === 'draw') {
+    send({ image: pad.toDataURL('image/png') }, true);
+    return;
+  }
+  if (!chosen) { confEl.textContent = 'Choose an image first.'; return; }
+  const fd = new FormData();
+  fd.append('file', chosen);
+  send(fd, false);
+};
+</script>
+</body>
+</html>
